@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 装好以后做的事：install.sh 最后运行它。图标坏了、程序挪了地方，也可以单独运行：node setup.mjs
-//   1. 确认 Claude Code 在、登录了
+//   1. 确认 Codex CLI 在、登录了
 //   2. 在「应用程序」里做「Vibe Learning」图标（mac/make-app.mjs）
 //   3. 桌面上放一个指向它的快捷方式
 //   4. 打开它：服务在后台开起来，浏览器打开首页
@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { engineCatalog } from './deepseek-agent.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const NAME = 'Vibe Learning';
@@ -26,17 +27,21 @@ if (process.platform !== 'darwin') {
   process.exit(1);
 }
 
-// 1. Claude Code
-let claude = '';
-try { claude = execFileSync('/bin/sh', ['-c', 'command -v claude'], { encoding: 'utf8' }).trim(); } catch { /* 没有 */ }
-if (!claude) {
-  console.error('找不到 Claude Code（claude 命令）。先装好它并登录，再运行一次。');
-  process.exit(1);
-}
+// 1. Codex：沿用本机登录，不改用户全局配置。
+let codex;
 try {
-  const st = JSON.parse(execFileSync(claude, ['auth', 'status'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 20000 }));
-  if (st && st.loggedIn === false) notes.push('Claude Code 还没登录：在终端运行 claude，照提示登录一次，再回来用。');
-} catch { /* 老版本没有这条命令，不管它 */ }
+  codex = process.env.VIBE_LEARNING_CODEX || execFileSync('/bin/sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).trim();
+  execFileSync(codex, ['login', 'status'], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 });
+  execFileSync(codex, ['app-server', '--help'], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 });
+} catch (e) {
+  const cat = await engineCatalog();
+  if (cat.engines.length < 2) {
+    console.error(`AI 通道检查失败：${String(e.stderr || e.message).trim()}\n${cat.deepseekError || '请登录 Codex 或在 dsh 中配置 DeepSeek。'}`);
+    process.exit(1);
+  }
+  notes.push('Codex 当前不可用；在首页明确选择已配置的 DeepSeek 通道后开始。');
+}
+if (codex) process.env.VIBE_LEARNING_CODEX = codex;
 
 // 2. 图标
 fs.mkdirSync(DATA, { recursive: true });
@@ -76,18 +81,18 @@ console.log(`
 
 以后怎么打开
   · 点桌面上的「${NAME}」（「应用程序」里也有，可以拖到程序坞）
-  · 或者在 Claude Code 里打 /vibe-learning
+  · 或者在 Codex 里说「打开 Vibe Learning」
 
 怎么用
   1. 在首页写一句想学的东西，按回车。AI 一边讲一边画图；有先后的事，图会分几页，点「下一步」往下翻。
-  2. 哪一段没看懂，用鼠标选中它，点「问 Claude」，问答会挂在旁边。
+  2. 哪一段没看懂，用鼠标选中它，点「问 AI」，问答会挂在旁边。
   3. 想看看自己懂没懂：鼠标移到回答上，点右上角的复述图标，用自己的话讲一遍，AI 会把你讲的画出来，帮你改对。
 
 要知道的
-  · 用的是你自己 Claude Code 的额度。每个回答都用 Opus 认真想，比平时聊天花得多。
+  · 默认使用 Codex；也可选择 dsh 已配置的 DeepSeek 官方通道或 CommandCode，沿用各自的认证和额度。
   · 学习记录只存在这台电脑上（${DATA.replace(os.homedir(), '~')}）。
-  · AI 只读得到每个学习项目自己的文件夹。想让它讲你电脑上的代码、软件，在 Claude Code 里说「让 Vibe Learning 能读我电脑上的文件」。
-  · 更新：在 Claude Code 里说「更新 Vibe Learning」。
+  · AI 默认只读学习项目和明确授权的资料，只能往项目的 files/ 保存，不能运行命令。
+  · 本地已适配 Codex 和 DeepSeek，更新时需要合并适配，不能直接覆盖为上游原版。
 ${notes.length ? '\n还要注意\n' + notes.map((n) => '  · ' + n).join('\n') + '\n' : ''}`);
 
 function writable(dir) {

@@ -6,16 +6,17 @@
 //   node serve.mjs run        在前台运行（看日志、调试用）
 // 每个学习项目在数据目录下的 <项目>/ 里：topic.json 是项目本身，data/qa/ 是问答（一问一个 JSON 文件），
 // files/ 是页面上的 AI 存下的资料。
-// 页面里提问，走这台电脑上 Claude Code 的登录（claude -p），花的是它的额度。
+// 页面里提问，走本机 Codex 的登录和额度，通过各通道的原生接口逐段返回。
 // 它能上网查；只读得到这个项目的文件夹和 topic.json 里 sources 写的路径（数据目录的 settings.json 里
 // readAnywhere 为 true 时，整台电脑都读得到）；只能往这个项目的 files/ 里写，不能运行命令。
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { startCodexAgent } from './codex-agent.mjs';
+import { startDeepSeekAgent, engineCatalog, resolveEngine } from './deepseek-agent.mjs';
 import { HERE, SLUG, embed, renderTopic, codeRev, listTopics, listModels } from './render.mjs';
 
 // 数据目录和端口：环境变量 VIBE_LEARNING_HOME、VIBE_LEARNING_PORT 可以换（VISUAL_LEARNING_* 是旧名字，也认）
@@ -30,7 +31,7 @@ const APP = 'vibe-learning';
 // 旧版本的服务也认，好把它换掉
 const OLD_APPS = ['visual-learning'];
 // 服务自己的代码改过，打开时就重启服务
-const CODE = String(Math.max(...['serve.mjs', 'render.mjs'].map((f) => fs.statSync(path.join(HERE, f)).mtimeMs)));
+const CODE = String(Math.max(...['serve.mjs', 'render.mjs', 'codex-agent.mjs', 'file-tools.mjs', 'deepseek-agent.mjs', 'deepseek-runtime.mjs', 'deepseek-loop.mjs'].map((f) => fs.statSync(path.join(HERE, f)).mtimeMs)));
 
 const COLS = ['qa'];
 const ID = /^[A-Za-z0-9_-]{1,80}$/;
@@ -138,6 +139,7 @@ async function handle(req, res) {
     return html(res, homePage(id));
   }
   if (parts[0] === 'api') {
+    if (req.method === 'GET' && parts[1] === 'engines') return json(res, 200, await engineCatalog());
     if (req.method === 'GET' && parts[1] === 'home') return json(res, 200, homeData());
     if (req.method === 'POST' && parts[1] === 'new') return newTopic(req, res);
     if (req.method === 'DELETE' && parts[1] === 'project') return deleteTopic(res, url.searchParams.get('slug'));
@@ -164,6 +166,18 @@ async function handle(req, res) {
   switch (`${req.method} ${parts[2]}`) {
     case 'GET rev':
       return json(res, 200, rev(dir));
+    case 'PUT engine': {
+      const body = await readBody(req, res);
+      if (body === undefined) return;
+      if (RUNS.get(dir)?.size) return json(res, 409, { error: 'busy', message: '请等当前开题或回答结束后再切换通道' });
+      let engine;
+      try { engine = await resolveEngine(body?.engine); } catch (e) { return json(res, 400, { error: 'engine', message: e.message }); }
+      if (RUNS.get(dir)?.size) return json(res, 409, { error: 'busy', message: '当前正在回答，请稍后切换' });
+      const topic = readJson(path.join(dir, 'topic.json'));
+      topic.engine = engine;
+      writeJson(path.join(dir, 'topic.json'), topic);
+      return json(res, 200, { topic });
+    }
     case 'GET topic':
       return json(res, 200, { topic: readJson(path.join(dir, 'topic.json')) });
     case 'GET doc': {
@@ -233,12 +247,15 @@ async function newTopic(req, res) {
   if (body === undefined) return;
   const q = String(body?.q ?? '').trim();
   if (!q || q.length > 4000) return json(res, 400, { error: 'q' });
+  let engine;
+  try { engine = await resolveEngine(body?.engine); } catch (e) { return json(res, 400, { error: 'engine', message: e.message }); }
   let slug;
   do slug = Date.now().toString(36) + Math.random().toString(36).slice(2, 5); while (fs.existsSync(path.join(ROOT, slug)));
   const dir = path.join(ROOT, slug);
   const plain = q.replace(/\s+/g, ' ');
   const topic = {
     schema: 2,
+    engine,
     slug,
     title: plain.length > 24 ? plain.slice(0, 24) + '…' : plain,
     scope: '',
@@ -287,7 +304,7 @@ async function prepareTopic(dir, q) {
   const r = await run.done;
   const topic = readJson(path.join(dir, 'topic.json'));
   if (!topic) return; // 项目被删了
-  const out = parseObject(r.text);
+  const out = r.error ? null : parseObject(r.text);
   const s = (v, n) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : '');
   if (out) {
     if (s(out.title, 40)) topic.title = s(out.title, 40);
@@ -462,21 +479,8 @@ async function ask(req, res, dir) {
 }
 
 // ---------- 本机的 AI ----------
-// tools：learn（回答问题：能读、能搜、能上网查，只能往 files/ 里写）、research（开题：能读、能上网查，不写）、none。
-// 读：默认只读得到这个项目的文件夹（工作目录）和 sources 里写的路径（--add-dir）；settings.json 里 readAnywhere 为 true 时整台电脑都能读
-// 返回 { done: Promise<{ text, model } 或 { error, message, text }>, kill }
-const SYSTEM = '你在学习者自己电脑上的学习页面里当导师。回答格式、规则和材料都在用户消息里，严格照着做。';
-// 只有一档：Opus，思考力度 high。xhigh 一个回答常要一到四分钟；medium 和 low 快不了多少，还常把 JSON 写坏，页面就丢字丢图
-const CLAUDE_MODEL = 'opus';
-const CLAUDE_EFFORT = 'high';
-// 每种是 [能用的工具, 不用问就允许的]；没列进第二项的，--permission-mode dontAsk 下一律拒绝。
-// 工作目录和 --add-dir 的目录里本来就能读、能搜，不用列；写文件归 Edit(…) 管（也管 Write）
-const CLAUDE_TOOLS = {
-  learn: ['Read,Grep,Glob,WebSearch,WebFetch,Write,Edit', 'WebSearch,WebFetch,Edit(./files/**)'],
-  research: ['Read,Grep,Glob,WebSearch,WebFetch', 'WebSearch,WebFetch'],
-};
-const READ_ANYWHERE = 'Read,Grep,Glob';
-const NARROW = '\n\n这台电脑上，你只读得到这个学习项目的文件夹，和材料里列出的资料路径，别处的文件读不到。学习者想让你读他电脑上别的文件，可以在 Claude Code 里说「让 Vibe Learning 能读我电脑上的文件」。';
+// tools：learn 可读资料、联网查、保存到 files/；research 只读和查资料；none 不提供工具。
+// Codex 以只读沙箱运行；文件读取和保存由 file-tools.mjs 的受限工具执行，不提供命令执行。
 // 数据目录下的 settings.json：{ "readAnywhere": true } 让页面上的 AI 能读整台电脑的文件
 function settings() {
   const s = readJson(path.join(ROOT, 'settings.json'));
@@ -493,9 +497,6 @@ function sourceDirs(cwd) {
   }
   return [...out].slice(0, 8);
 }
-// 从 Claude Code 里启动时会带上这些，传给子进程会让它以为自己是嵌套会话
-const SESSION_ENV = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_PID', 'CLAUDE_EFFORT'];
-
 // 每个项目正在跑的 AI（开题、回答），删项目时先停掉
 const RUNS = new Map();
 function runAgent(opts) {
@@ -505,64 +506,11 @@ function runAgent(opts) {
   run.done.then(() => { set.delete(run); if (!set.size && RUNS.get(opts.cwd) === set) RUNS.delete(opts.cwd); });
   return run;
 }
-function startAgent({ prompt, cwd, tools, onDelta = () => {}, onStatus = () => {} }) {
-  const env = { ...process.env };
-  for (const k of SESSION_ENV) delete env[k];
-  const t = CLAUDE_TOOLS[tools];
-  const wide = t && settings().readAnywhere === true;
-  const access = !t ? [] : ['--allowedTools', wide ? READ_ANYWHERE + ',' + t[1] : t[1], ...sourceDirs(cwd).flatMap((d) => ['--add-dir', d]), '--permission-mode', 'dontAsk'];
-  const child = spawn('claude', [
-    '-p', '--safe-mode', '--tools', t ? t[0] : '', ...access,
-    '--strict-mcp-config', '--no-session-persistence',
-    '--model', CLAUDE_MODEL, '--effort', CLAUDE_EFFORT, '--system-prompt', SYSTEM + (t && !wide ? NARROW : ''),
-    '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
-  ], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
-  let text = '';
-  let stderr = '';
-  let settle;
-  const done = new Promise((r) => { settle = r; });
-  let over = false;
-  const finish = (o) => { if (!over) { over = true; settle(o); } };
-  child.on('error', (e) => finish({ error: e.code === 'ENOENT' ? 'no_cli' : 'upstream_error', message: e.message, text }));
-  child.stdin.on('error', () => {});
-  child.stdin.end(prompt);
-  child.stderr.on('data', (b) => { stderr = (stderr + b).slice(-4000); });
-  readline.createInterface({ input: child.stdout }).on('line', (line) => {
-    let o;
-    try { o = JSON.parse(line); } catch { return; }
-    if (o.type === 'stream_event' && o.event?.type === 'content_block_delta' && o.event.delta?.type === 'text_delta') {
-      text += o.event.delta.text;
-      if (!over) onDelta(o.event.delta.text);
-    } else if (o.type === 'assistant' && Array.isArray(o.message?.content)) {
-      for (const c of o.message.content) {
-        if (c?.type !== 'tool_use') continue;
-        text = '';
-        if (!over) onStatus(toolStatus(c.name, c.input));
-      }
-    } else if (o.type === 'result') {
-      if (o.is_error || o.subtype !== 'success') finish({ error: errorCode(o.result ?? o.subtype), message: String(o.result ?? o.subtype ?? '').slice(0, 400), text });
-      else finish({ text: typeof o.result === 'string' && o.result ? o.result : text, model: CLAUDE_MODEL });
-    }
-  });
-  child.on('close', () => {
-    if (over) return;
-    if (stderr.trim()) console.error(new Date().toISOString(), 'claude -p：', stderr.trim().slice(-800));
-    finish(text ? { text, model: CLAUDE_MODEL } : { error: errorCode(stderr), message: stderr.trim().slice(-400), text });
-  });
-  return { done, kill: () => { if (!over) { finish({ error: 'cancelled', text }); child.kill('SIGTERM'); } } };
-}
-
-function toolStatus(name, input) {
-  const i = input ?? {};
-  const base = (f) => String(f ?? '').split('/').filter(Boolean).pop() ?? '';
-  const cut = (v) => { const t = String(v ?? ''); return t.length > 40 ? t.slice(0, 40) + '…' : t; };
-  if (name === 'Read') return '在读 ' + base(i.file_path);
-  if (name === 'Grep') return '在搜「' + cut(i.pattern) + '」';
-  if (name === 'Glob') return '在找文件 ' + cut(i.pattern);
-  if (name === 'WebSearch') return '在网上搜「' + cut(i.query) + '」';
-  if (name === 'WebFetch') { try { return '在看网页 ' + new URL(i.url).host; } catch { return '在看网页'; } }
-  if (name === 'Write' || name === 'Edit') return '在存 ' + base(i.file_path);
-  return '在查资料';
+function startAgent(opts) {
+  const engine = readJson(path.join(opts.cwd, 'topic.json'))?.engine ?? { id: 'codex' };
+  const args = { ...opts, sources: sourceDirs(opts.cwd), readAnywhere: settings().readAnywhere === true };
+  if (engine.id === 'codex') return startCodexAgent(args);
+  return startDeepSeekAgent({ ...args, engine });
 }
 
 // 页面发来的是多轮对话；命令行只收一段文字，拼起来
@@ -572,16 +520,6 @@ function flatten(turns) {
   const last = rest.pop();
   const history = rest.map((t) => (t.role === 'assistant' ? '导师（你）：' : '学习者：') + t.content).join('\n\n');
   return first.content + (history ? '\n\n【之前的对话】\n' + history : '') + '\n\n【学习者现在说】\n' + last.content;
-}
-
-function errorCode(msg) {
-  const s = String(msg ?? '');
-  if (/not logged in|log ?in|\/login|auth|credential|api key|401/i.test(s)) return 'session_expired';
-  // 连不上 Anthropic：多半是网络或代理
-  if (/ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|Unable to connect|fetch failed|network|socket hang up|timed? ?out/i.test(s)) return 'network';
-  if (/rate.?limit|usage limit|limit reached|overloaded|429|529/i.test(s)) return 'rate_limited';
-  if (/prompt is too long|too long|context length/i.test(s)) return 'prompt_too_large';
-  return 'upstream_error';
 }
 
 // ---------- 小工具 ----------

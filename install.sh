@@ -1,25 +1,24 @@
 #!/bin/bash
-# Vibe Learning：安装，或者更新到最新（只支持 Mac）。
+# Vibe Learning Codex 版：从本地适配源码安装或修复（只支持 Mac）。
 #
-#   curl -fsSL https://raw.githubusercontent.com/Tasihi89/vibe-learning/main/install.sh | bash
+#   bash /path/to/vibe-learning/install.sh
 #
 # 做的事：
-#   1. 确认这台 Mac 上装了 Claude Code
-#   2. 把程序放到 ~/.claude/skills/vibe-learning/（它同时是一个 Claude Code skill，打 /vibe-learning 就能用）
+#   1. 确认这台 Mac 上装了 Codex CLI
+#   2. 把程序放到 ~/.codex/skills/vibe-learning/（它同时是一个 Codex skill）
 #   3. 找一个 18 版以上的 Node；没有就下载官方的一份，只放在 ~/.vibe-learning/_node/，不动系统
 #   4. 运行 setup.mjs：在「应用程序」里做 Vibe Learning 图标、桌面放一个快捷方式、打开首页
-# 学习记录在 ~/.vibe-learning/，更新时不动。
+# 学习记录在 ~/.vibe-learning/。保留 Codex 适配，不自动下载并覆盖为上游 Claude 版本。
 #
 # 测试用的环境变量（平时不用）：VIBE_LEARNING_SOURCE（从本地文件夹装，不下载）、VIBE_LEARNING_DIR（装到哪）、
 # VIBE_LEARNING_HOME（数据目录）、VIBE_LEARNING_APP_DIR、VIBE_LEARNING_DESKTOP、VIBE_LEARNING_NO_OPEN、VIBE_LEARNING_NODE_DOWNLOAD
 set -euo pipefail
 
-# 整个脚本包在 main 里：用 curl … | bash 运行时，bash 先读完整个脚本再执行
+# 从已适配的本地目录安装，不直接运行上游远程脚本。
 main() {
 
-  REPO="Tasihi89/vibe-learning"
-  BRANCH="main"
-  DIR="${VIBE_LEARNING_DIR:-$HOME/.claude/skills/vibe-learning}"
+  SOURCE="${VIBE_LEARNING_SOURCE:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)}"
+  DIR="${VIBE_LEARNING_DIR:-${CODEX_HOME:-$HOME/.codex}/skills/vibe-learning}"
   DATA="${VIBE_LEARNING_HOME:-$HOME/.vibe-learning}"
   NODE_MAJOR=22
 
@@ -28,46 +27,36 @@ main() {
 
   [ "$(uname -s)" = "Darwin" ] || fail "Vibe Learning 目前只支持 Mac。"
 
-  # ---------- 1. Claude Code ----------
-  step "检查 Claude Code"
-  CLAUDE="$(command -v claude 2>/dev/null || true)"
-  for c in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" /opt/homebrew/bin/claude /usr/local/bin/claude; do
-    if [ -z "$CLAUDE" ] && [ -x "$c" ]; then CLAUDE="$c"; fi
+  # ---------- 1. Codex CLI ----------
+  step "检查 AI 运行环境"
+  CODEX="$(command -v codex 2>/dev/null || true)"
+  for c in "$HOME/.local/bin/codex" /opt/homebrew/bin/codex /usr/local/bin/codex; do
+    if [ -z "$CODEX" ] && [ -x "$c" ]; then CODEX="$c"; fi
   done
-  [ -n "$CLAUDE" ] || fail "这台电脑上找不到 Claude Code。先装好它并登录（https://claude.com/claude-code），再运行一次。"
-  # 图标会记下现在的 PATH，确保里面有 claude
-  export PATH="$(dirname "$CLAUDE"):$PATH"
-  echo "  找到了：$CLAUDE"
+  if [ -z "$CODEX" ]; then
+    DSH_APP="${VIBE_LEARNING_DSH_APP:-/Applications/DeepSeek Harness.app}"
+    [ -x "$DSH_APP/Contents/MacOS/DeepSeek Harness" ] || fail "找不到 Codex 或 DeepSeek Harness。先安装并配置其中一个。"
+    export VIBE_LEARNING_DSH_APP="$DSH_APP"
+  fi
+  # 图标会记下现在的 PATH，确保里面有 codex
+  if [ -n "$CODEX" ]; then
+    export PATH="$(dirname "$CODEX"):$PATH"
+    export VIBE_LEARNING_CODEX="$CODEX"
+    echo "  找到了：$CODEX"
+  fi
 
-  # ---------- 2. 程序 ----------
-  step "下载 Vibe Learning"
+  # ---------- 2. 本地 Codex 适配源码 ----------
+  step "安装 Vibe Learning 本地适配版"
+  [ -f "$SOURCE/codex-agent.mjs" ] && [ -f "$SOURCE/deepseek-agent.mjs" ] && [ -f "$SOURCE/SKILL.md" ] || fail "来源不是 Codex 适配版，拒绝覆盖现有程序。"
   mkdir -p "$(dirname "$DIR")"
   if [ -e "$DIR" ] && [ ! -f "$DIR/serve.mjs" ]; then
-    fail "$DIR 已经有别的东西了（不是 Vibe Learning）。挪走它再运行一次。"
+    fail "$DIR 已经有别的东西了，没有覆盖。"
   fi
-  can_git() { /usr/bin/xcode-select -p >/dev/null 2>&1 && command -v git >/dev/null 2>&1; }
-  if [ -n "${VIBE_LEARNING_SOURCE:-}" ]; then
-    mkdir -p "$DIR"
-    rsync -a --delete --exclude .git --exclude local "$VIBE_LEARNING_SOURCE/" "$DIR/"
-    echo "  从 $VIBE_LEARNING_SOURCE 复制好了"
-  elif [ -d "$DIR/.git" ] && can_git; then
-    git -C "$DIR" pull --ff-only --quiet || fail "$DIR 里的文件改过，没法自动更新。用 git 自己合并一下，或者删掉这个文件夹再装。"
-    echo "  更新好了"
-  elif [ ! -e "$DIR" ] && can_git; then
-    git clone --quiet --depth 1 -b "$BRANCH" "https://github.com/$REPO.git" "$DIR" || fail "下载失败，看看网络（上 GitHub 要开代理的话，先打开代理）。"
-    echo "  下载好了"
-  else
-    # 没有 git（新 Mac 上常见）：下载压缩包
-    TMP="$(mktemp -d)"
-    trap 'rm -rf "$TMP"' EXIT
-    curl -fsSL "https://codeload.github.com/$REPO/tar.gz/refs/heads/$BRANCH" | tar -xz -C "$TMP" \
-      || fail "下载失败，看看网络（上 GitHub 要开代理的话，先打开代理）。"
-    SRC="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    [ -f "$SRC/serve.mjs" ] || fail "下载下来的东西不对。"
-    mkdir -p "$DIR"
-    rsync -a --delete --exclude .git --exclude local "$SRC/" "$DIR/"
-    echo "  下载好了"
+  mkdir -p "$DIR"
+  if [ "$(cd "$SOURCE" && pwd -P)" != "$(cd "$DIR" && pwd -P)" ]; then
+    rsync -a --delete --exclude .git --exclude local "$SOURCE/" "$DIR/"
   fi
+  echo "  程序位置：$DIR"
 
   # ---------- 3. Node ----------
   step "检查 Node"

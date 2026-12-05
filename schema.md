@@ -24,6 +24,7 @@
 ```jsonc
 {
   "schema": 2,
+  "engine": { "id": "codex" },       // 新项目默认；旧项目缺省仍是 Codex。DeepSeek 还保存 model、reasoningEffort
   "slug": "mvs1j7ovsvz",             // 小写字母、数字、连字符；和目录名一样
   "title": "VS Code 怎么用",          // 主题名，短
   "scope": "这次想弄懂什么，一句话",
@@ -95,3 +96,5 @@
 一条备注就是 `thread` 相同的一串问答；它挂在 `anchor.qa` 那个问答的回答上，那个问答在哪一页，备注就在哪一页的侧栏里。备注里还能再长备注，一层层下去。
 
 旧版本留下的字段（`topic.json` 的 `root`、`base`；问答里的 `tier`、`focus`、`angles`、`ctx`、`pano`、`extra`；`data/meta/map.json`）页面不再用，留着不影响。问答里的 `extra` 还会接在原回答后面显示。
+
+`engine.id` 可为 `codex`、`deepseek-account`、`deepseek-official` 或 `commandcode`。DeepSeek 的 `model` 保存原生模型 id，`reasoningEffort` 保存思考力度。新建/手动切换时验证通道；后续失败保持原选择并报错，不回退。
